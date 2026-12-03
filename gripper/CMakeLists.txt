@@ -46,6 +46,8 @@ install(PROGRAMS
   gripper/user.py
   gripper/suction_gripper.py
   gripper/arm_control.py
+  gripper/avf_node.py
+  gripper/sim_pressure.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
