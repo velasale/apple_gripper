@@ -95,13 +95,14 @@ def _node(pressures, collision=None, manip=None):
         get_logger=lambda: log,
         get_parameter=lambda n: SimpleNamespace(value=PARAMS[n]),
         avf_collision_weights=collision or (lambda w: np.ones(len(w))),
-        manipulability_weights=manip or (lambda w: np.ones(len(w))),
-        _log_weights=lambda *a: None)
+        manipulability_weights=manip or (lambda w, **_: np.ones(len(w))),
+        _log_weights=lambda *a, **k: None, _servo_step=0, _last_wedge_eval=None)
     return node, log
 
 
 def _servo(node):
     gc = pytest.importorskip('grasp_controller')
+    node._evaluate_wedge = lambda: gc.GraspController._evaluate_wedge(node)
     return gc.GraspController.wedge_servo_twist(node)
 
 
@@ -168,3 +169,16 @@ def test_servo_two_cups_uses_narrow_wedge():
         return np.ones(len(w))
     twist, reason = _servo(_node(TWO_CUPS, collision=collision)[0])
     assert reason == 'ok' and seen['n'] == 13           # +-30 deg at 5 deg spacing
+
+
+def test_steps_are_shared_and_recorded_for_low_score():
+    # One step index per wedge evaluation, passed to the manipulability and weight logs, and the
+    # weights are logged even when no axis passes (so legacy / stopped ticks are recorded too)
+    steps, logged = [], []
+    node, _ = _node(ONE_CUP, collision=lambda w: np.zeros(len(w)),
+                    manip=lambda w, call_index=None: steps.append(call_index) or np.ones(len(w)))
+    node._log_weights = lambda wedge, weights, score, step=None: logged.append(step)
+    assert _servo(node) == (None, 'low_score')
+    assert _servo(node) == (None, 'low_score')
+    assert steps == [0, 1] and logged == [0, 1] and node._servo_step == 2
+    assert node._last_wedge_eval['step'] == 1 and node._last_wedge_eval['idx'] is None

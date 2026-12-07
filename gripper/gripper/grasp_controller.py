@@ -133,7 +133,7 @@ class GraspController(Node):
         
         #----------------------------------- NODE PROPERTIES ----------------------------------#
         # Recurring method
-        self.timer = self.create_timer(0.01, self.timer_callback)
+        self.timer = self.create_timer(0.02, self.timer_callback)
 
         # Parameters    
         self.MAX_JOINT_SPEED = 0.3               # Parameter to max out the joint speeds
@@ -141,7 +141,7 @@ class GraspController(Node):
         self.ENGAGEMENT_THRESHOLD = 600             # Air pressure threshold to tell when a cup engaged
         #self.GRIPPER_HEIGHT = 0.19                  # [m] Distance form 'tool0' to the center of the gripper with same height as engaged suctino cups
         self.KP = self.MAX_JOINT_SPEED/800          # Proportional constant: converts max pressure error (1000-200 = 800)hPa to max joint speed rad/sec
-        self.TIME_OUT = rclpy.duration.Duration(seconds=3.5)   # Time out for time based grasping strategy.
+        self.TIME_OUT = rclpy.duration.Duration(seconds=8)   # Time out for time based grasping strategy.
 
         ### Tf2
         self.tf_buffer = Buffer()
@@ -171,16 +171,25 @@ class GraspController(Node):
         self.declare_parameter("servo_gain_manipulability", 0.5)
         self.declare_parameter("servo_min_score", 0.05)         # below this: stop and close the gripper
         self.declare_parameter("servo_jacobian_frame", "base")  # UR DH base frame (NOT base_link)
+        # Singularity stop: when the full 6x6 Jacobian fails either check, every manipulability
+        # weight is 0, the wedge scores 0 and servoing stops (MoveIt Servo slows at cond 100, stops at 200)
+        self.declare_parameter("servo_manipulability_threshold", 0.01)  # min Yoshikawa w = |det J|
+        self.declare_parameter("servo_condition_threshold", 80.0)       # max condition number of J
         # Manipulability log: one CSV per grasp (end-effector position + Jacobian each servo step)
         # Default data_dir is the 'data' folder of the gripper source package (resolved through the
         # symlink-install link of this script); override with -p data_dir:=/some/path
         self.declare_parameter("log_manipulability_csv", True)
         self.declare_parameter("log_weight_csv", True)          # wedge weights + score per servo step
+        self.declare_parameter("log_servo_csv", True)           # commanded twist + pressures per servo tick
         self.declare_parameter("data_dir", str(Path(__file__).resolve().parents[1] / "data"))
         self.weight_csv_path = None                             # set per grasp by _start_weight_log()
         self._weight_log_index = 0
         self.manip_csv_path = None                              # set per grasp by _start_manipulability_log()
         self._manip_log_index = 0                               # next call_index for the manipulability CSV
+        self._last_wedge_eval = None
+        self.servo_csv_path = None                              # set per grasp by _start_servo_log()
+        self._servo_step = 0        # wedge evaluations this grasp: call_index shared by all three CSVs
+        self._grasp_t0 = time.monotonic()
         self.APPROACH_SPEED = 0.05                               # [m/s] along gripper +z
 
         self.use_avf = self.get_parameter("use_avf").value
@@ -249,9 +258,7 @@ class GraspController(Node):
     def grasp_apple_callback(self, request, response):
 
         self.get_logger().info("Activating grasping node")
-        self._start_manipulability_log()
-        self._start_weight_log()
-        self._start_weight_log()
+        self._start_grasp_logs()
         self.move_flag = True
         self.running = True     
         self.vacuum_flag = False
@@ -290,9 +297,7 @@ class GraspController(Node):
         Action server callback to execute the grasping action.
         """
         self.get_logger().info("Executing grasp action")
-        self._start_manipulability_log()
-        self._start_weight_log()
-        self._start_weight_log()
+        self._start_grasp_logs()
         self.move_flag = True
         self.running = True     
         self.vacuum_flag = False
@@ -416,7 +421,9 @@ class GraspController(Node):
     
     ## --- RUNNING FUNCTION TO CONTROL THE FLOW OF THE SERVICES 
     def timer_callback(self):
-        
+        # Servo outcome of this tick, for the servo CSV (set in the servoing branch)
+        reason, wedge_reason, wedge_eval = "", "", None
+
         # Create a Twist message for moving the arm
         msg = TwistStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -488,6 +495,8 @@ class GraspController(Node):
                 if self.servo_controller == "legacy":
                     # Original servoing: rotate about the single best axis from the pressures,
                     # pivoting about the center of rotation (frame_id = 'gripper_scups_link').
+                    # Evalueate wedge for logging
+                    _, wedge_reason, wedge_eval = self._evaluate_wedge()
                     angular_velocities = np.array([self.angular_speed_x, self.angular_speed_y, 0.0])
                     position_vector = np.array([-self.cr_x, -self.cr_y, -self.GRIPPER_HEIGHT])
                     linear_velocities = np.cross(angular_velocities, position_vector)
@@ -504,6 +513,7 @@ class GraspController(Node):
                     # manipulability. Each wedge row already contains the linear velocity that keeps
                     # the center of rotation fixed, so it is published as is.
                     twist, reason = self.wedge_servo_twist()
+                    wedge_reason, wedge_eval = reason, self._last_wedge_eval
 
                 if twist is not None:
                     msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z = (float(x) for x in twist[:3])
@@ -516,15 +526,16 @@ class GraspController(Node):
                 #                            throttle_duration_sec=1.0)
                 elif reason == "low_score":
                     # Every axis is blocked / too poor: stop and close the gripper with what is engaged
-                    self.get_logger().warn("Servoing: no acceptable axis in the wedge "
-                                           "(collision / manipulability), closing the gripper",
+                    self.get_logger().warn("Servoing: no acceptable axis in the wedge (blocked by "
+                                           "collision, or the arm is near a singularity), "
+                                           "closing the gripper",
                                            throttle_duration_sec=1.0)
                     self.move_flag = False
                 # reason == "all_cups": zero twist, the all-engaged check below ends the grasp
 
             
             # Number of suction cups engaged before grasp
-            if ((scA < thr and scB < thr and scC < thr) or (scA < thr   and scB < thr and scC < thr)) and self.grasp_strategy == "pressure": #or (scB < thr  and scC < thr)) and self.grasp_strategy == "pressure":                
+            if ((scA < thr and scB < thr) or (scA < thr and scC < thr) or (scB < thr  and scC < thr)) and self.grasp_strategy == "pressure": #or (scB < thr  and scC < thr)) and self.grasp_strategy == "pressure":                
                 msg.twist.linear.x = 0.0
                 msg.twist.linear.y = 0.0
                 msg.twist.linear.z = 0.0
@@ -546,6 +557,8 @@ class GraspController(Node):
         #         self.move_flag = False       
             #self.get_logger().info("Sending Stuff")
         # Publish Twist message
+            if self.state == "servoing":
+                self._log_servo(msg, reason, wedge_reason, wedge_eval)
             self.grasp_servo_publisher.publish(msg)
 
 
@@ -583,7 +596,7 @@ class GraspController(Node):
         return score.weights
 
 
-    def manipulability_weights(self, wedge):
+    def manipulability_weights(self, wedge, call_index=None):
         """Manipulability weight for each axis in the wedge.
 
         Looks up the rotation from 'gripper_scups_link' to the Jacobian frame (servo_jacobian_frame,
@@ -608,9 +621,14 @@ class GraspController(Node):
             return ones
         r = tf.transform.rotation
         R = Rotation.from_quat([r.x, r.y, r.z, r.w]).as_matrix()
-        weights = score_wedge_by_manipulability(wedge, self._q, R, csv_path=self.manip_csv_path,
-                                                call_index=self._manip_log_index)
-        if self.manip_csv_path is not None:
+        g = self.get_parameter
+        weights = score_wedge_by_manipulability(
+            wedge, self._q, R,
+            manipulability_threshold=g("servo_manipulability_threshold").value,
+            condition_threshold=g("servo_condition_threshold").value,
+            csv_path=self.manip_csv_path,
+            call_index=self._manip_log_index if call_index is None else call_index)
+        if self.manip_csv_path is not None and call_index is None:
             self._manip_log_index += 1                          # one CSV row written per call
         return weights
 
@@ -653,9 +671,10 @@ class GraspController(Node):
         self.weight_csv_path = data_dir / time.strftime("weight_%Y%m%d_%H%M%S.csv")
         self.get_logger().info(f"Weight log: {self.weight_csv_path}")
 
-    def _log_weights(self, wedge, weights, score):
+    def _log_weights(self, wedge, weights, score, step=None):
         """Append this servo step's weights and combined score to the weight CSV (4 rows per step:
-        pressure, collision, manipulability, score; one column per wedge axis)."""
+        pressure, collision, manipulability, score; one column per wedge axis). step is the shared
+        call_index (same as the manipulability and servo CSVs); None uses the weight log's counter."""
         if self.weight_csv_path is None:
             return
         write_header = not self.weight_csv_path.exists() or self.weight_csv_path.stat().st_size == 0
@@ -669,18 +688,24 @@ class GraspController(Node):
             writer = csv.writer(f)
             if write_header:
                 writer.writerow(["call_index", "weight_type"] + [f"w_{i}" for i in range(len(wedge))])
+            index = self._weight_log_index if step is None else step
             for weight_type, values in rows_to_write.items():
-                writer.writerow([self._weight_log_index, weight_type] + list(values))
+                writer.writerow([index, weight_type] + list(values))
         self._weight_log_index += 1
 
-    def wedge_servo_twist(self):
-        """Pressure-servo control step: build the wedge of axes from the current pressures, weight
-        it by pressure, collision and manipulability, and choose the twist to command.
+    def _evaluate_wedge(self):
+        """Build the wedge of axes from the current pressures, weight it by pressure, collision and
+        manipulability, choose the best axis and record the step (manipulability + weight CSVs).
 
-        Returns (twist, reason):
+        Used by the wedge controller to command the twist, and by the legacy controller only to
+        record what the wedge would have done.
+
+        Returns (twist, reason, info):
             twist  (6,) [v; w] in 'gripper_scups_link' axes about tool0, or None
             reason 'ok', 'no_cups' (no cup below ENGAGEMENT_THRESHOLD), 'all_cups' (all three
                    engaged) or 'low_score' (best axis below servo_min_score -> stop and close)
+            info   None when there is no wedge, else {'step', 'wedge', 'idx', 'score', 'speed'}
+                   (idx is None when no axis passed servo_min_score)
         """
         g = self.get_parameter
         pressures = self.air_averages
@@ -690,12 +715,14 @@ class GraspController(Node):
                               engage_threshold=self.ENGAGEMENT_THRESHOLD)
         if len(wedge) == 0:
             n_engaged = sum(p < self.ENGAGEMENT_THRESHOLD for p in pressures)
-            return None, ("all_cups" if n_engaged == 3 else "no_cups")
+            return None, ("all_cups" if n_engaged == 3 else "no_cups"), None
 
+        step = self._servo_step
+        self._servo_step += 1
         weights = {
             "pressure": weight_wedge_pressure(pressures, wedge, g("servo_weight_type").value),
             "collision": self.avf_collision_weights(wedge),
-            "manipulability": self.manipulability_weights(wedge),
+            "manipulability": self.manipulability_weights(wedge, call_index=step),
         }
         gains = {
             "pressure": g("servo_gain_pressure").value,
@@ -705,17 +732,96 @@ class GraspController(Node):
         speed = self.KP * np.linalg.norm(net_air_pressure(pressures))
         twist, idx, score = choose_wedge_twist(wedge, weights, gains, speed,
                                                g("servo_min_score").value)
-        if twist is None:
-            self.get_logger().warn(f"Servo wedge: best score {score.max():.3f} below "
-                                   f"servo_min_score {g('servo_min_score').value}",
-                                   throttle_duration_sec=1.0)
-            return None, "low_score"
-        self.get_logger().info(f"Servo wedge: axis {idx}/{len(wedge) - 1} (middle {len(wedge) // 2}), "
-                               f"score {score[idx]:.2f}, speed {speed:.3f} rad/s",
-                               throttle_duration_sec=1.0)
+        self._log_weights(wedge, weights, score, step=step)
+        info = {"step": step, "wedge": wedge, "idx": idx, "score": score, "speed": speed}
+        return twist, ("ok" if twist is not None else "low_score"), info
 
-        self._log_weights(wedge, weights, score)
-        return twist, "ok"
+    def wedge_servo_twist(self):
+        """Pressure-servo control step of the wedge controller: evaluate the wedge and return the
+        twist to command. Returns (twist, reason) as _evaluate_wedge does."""
+        twist, reason, info = self._evaluate_wedge()
+        self._last_wedge_eval = info
+        if reason == "low_score":
+            self.get_logger().warn(f"Servo wedge: best score {info['score'].max():.3f} below "
+                                   f"servo_min_score {self.get_parameter('servo_min_score').value}",
+                                   throttle_duration_sec=1.0)
+        elif reason == "ok":
+            idx, n = info["idx"], len(info["wedge"])
+            self.get_logger().info(f"Servo wedge: axis {idx}/{n - 1} (middle {n // 2}), "
+                                   f"score {info['score'][idx]:.2f}, speed {info['speed']:.3f} rad/s",
+                                   throttle_duration_sec=1.0)
+        return twist, reason
+
+    def _start_grasp_logs(self):
+        """Start this grasp's CSVs (manipulability, weight, servo) and reset the shared step."""
+        self._start_manipulability_log()
+        self._start_weight_log()
+        self._start_servo_log()
+
+    def _start_servo_log(self):
+        """Start a new servo CSV for this grasp in data_dir: one row per servoing tick with the
+        command actually published, for comparing the wedge and legacy controllers.
+
+        Leaves servo_csv_path as None (no logging) when log_servo_csv is off or the folder can't
+        be created.
+        """
+        self.servo_csv_path = None
+        self._servo_step = 0
+        self._grasp_t0 = time.monotonic()
+        if not self.get_parameter("log_servo_csv").value:
+            return
+        data_dir = Path(self.get_parameter("data_dir").value).expanduser()
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.get_logger().warn(f"Servo log: can't create {data_dir} ({exc}), not logging")
+            return
+        self.servo_csv_path = data_dir / time.strftime("servo_%Y%m%d_%H%M%S.csv")
+        self.get_logger().info(f"Servo log: {self.servo_csv_path}")
+
+    def _log_servo(self, msg, reason, wedge_reason, wedge_eval):
+        """Append one servoing tick to the servo CSV.
+
+        Columns:
+            t                seconds since the grasp started
+            call_index       wedge step of this tick (rows in the manipulability / weight CSVs
+                             with the same call_index); empty when there was no wedge
+            controller       'wedge' or 'legacy'
+            reason           controller outcome ('ok', 'low_score', 'no_cups', 'all_cups', 'legacy')
+            wedge_reason     what the wedge evaluation returned this tick (same values)
+            p_a, p_b, p_c    averaged pressures [hPa]
+            wedge_size       number of axes in the wedge (0 when none)
+            wedge_choice     axis the wedge controller chose (or would choose, in legacy mode)
+            commanded_axis   wedge axis closest to the published rotation axis
+            axis_offset_deg  angle between the published rotation axis and that wedge axis
+            best_score       highest combined wedge score this tick
+            v_x..w_z         published twist ('gripper_scups_link' axes, about tool0), after the
+                             engagement stop has zeroed it
+        """
+        if self.servo_csv_path is None:
+            return
+        v = np.array([msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z])
+        w = np.array([msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z])
+        step = size = choice = commanded = offset = best = ""
+        if wedge_eval is not None:
+            wedge, score = wedge_eval["wedge"], wedge_eval["score"]
+            step, size, best = wedge_eval["step"], len(wedge), float(np.max(score))
+            choice = "" if wedge_eval["idx"] is None else int(wedge_eval["idx"])
+            if np.linalg.norm(w) > 1e-9:
+                cosines = wedge[:, 3:] @ (w / np.linalg.norm(w))
+                commanded = int(np.argmax(cosines))
+                offset = float(np.degrees(np.arccos(np.clip(cosines[commanded], -1.0, 1.0))))
+        write_header = not self.servo_csv_path.exists() or self.servo_csv_path.stat().st_size == 0
+        with open(self.servo_csv_path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if write_header:
+                writer.writerow(["t", "call_index", "controller", "reason", "wedge_reason",
+                                 "p_a", "p_b", "p_c", "wedge_size", "wedge_choice",
+                                 "commanded_axis", "axis_offset_deg", "best_score",
+                                 "v_x", "v_y", "v_z", "w_x", "w_y", "w_z"])
+            writer.writerow([time.monotonic() - self._grasp_t0, step, self.servo_controller, reason,
+                             wedge_reason, *map(float, self.air_averages[:3]), size, choice,
+                             commanded, offset, best, *v.tolist(), *w.tolist()])
 
 
     ## --- FUNCTIONS TRIGGERED BY TOPIC SUBSCRIBERS

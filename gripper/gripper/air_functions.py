@@ -256,15 +256,19 @@ def score_wedge_by_manipulability(
     wedge: np.ndarray,
     q: np.ndarray,
     R_gripper_to_jacobian: np.ndarray,
-    manipulability_threshold: float = 0.04,
-    condition_threshold: float = 20.0,
+    manipulability_threshold: float = 0.01,
+    condition_threshold: float = 80.0,
     csv_path: str | Path | None = None,
     call_index: int | None = None,
 ) -> np.ndarray:
     """
     Score each candidate twist in *wedge* by how well the UR5e can execute it
     at joint configuration *q*, returning a [0, 1]-normalised weight per row.
- 
+
+    Weights are normalized to the condition of the manipulability is calculated
+    evaluated in this function. If the manipulability is poorly conditioned, the
+    weights are returned as zeros. 
+    
     Parameters
     wedge : (N, 6) or (0, 6) ndarray
  
@@ -277,37 +281,29 @@ def score_wedge_by_manipulability(
         Applied to both the v and w components of each twist before scoring.
     
     manipulability_threshold : float, optional
-        Minimum acceptable Yoshikawa manipulability w = prod(sigma).
-        If w < threshold all weights are zeroed.  Default 0.04.
-        A well-conditioned UR5e mid-workspace has w ≈ 0.08–0.15; values
-        below ~0.04 indicate proximity to a singularity.
- 
+        Minimum acceptable Yoshikawa manipulability w = prod(sigma) = |det J| of the full 6x6
+        Jacobian. If w < threshold all weights are zeroed. Default 0.01.
+        Measured on the harvest runs: w ~ 0.06 at the start of a grasp, 0.015 where MoveIt
+        Servo starts slowing down (condition number 100) and 0.008 where it stops (200).
+
     condition_threshold : float, optional
-        Maximum acceptable condition number sigma_max / sigma_min of Jv.
-        If cond > threshold all weights are zeroed.  Default 20.0.
-        Complements the Yoshikawa measure: a high condition number means
-        the ellipsoid is very elongated even if its volume is non-zero.
+        Maximum acceptable condition number sigma_max / sigma_min of the full 6x6 Jacobian, the
+        same measure MoveIt Servo uses (ur_servo.yaml: slows down at 100, stops at 200).
+        If cond > threshold all weights are zeroed. Default 80, so the grasp controller stops
+        before Servo starts slowing the arm down.
+
+        Both checks use the full Jacobian. The linear rows J[:3, :] alone stay well conditioned
+        at the UR elbow and wrist singularities, because the wrist can still move the flange in
+        every direction by also rotating it, so a linear-only check does not see them.
 
     csv_path : str or Path or None, optional
-        If given, append one row (call_index, end-effector position, Jacobian) to this CSV.
+        If given, append one row per call to this CSV:
+        call_index, p_ee_x/y/z (flange position), q_0..q_5, yoshikawa, condition, J_00..J_55
+        (full Jacobian, row-major).
 
     call_index : int or None, optional
         Index written in the row. Pass a running counter from the caller; if None it is found
         by counting the rows already in the file, which rereads the whole file every call.
- 
-    save_ellipse_plot : bool
-        If True, compute the manipulability ellipse and save a figure to
-        *ellipse_save_path*.  Default False.
- 
-    ellipse_save_path : str or Path
-        Output path for the ellipse figure (png / pdf / svg).
-        Only used when save_ellipse_plot is True.
- 
-    ellipse_scale : float, optional
-        Visual scale factor for the ellipsoid size in the plot.
- 
-    dpi : int, optional
-        Figure resolution.  Only used when save_ellipse_plot is True.
     """
     wedge = np.asarray(wedge, dtype=np.float64)
     if wedge.shape[0] == 0:
@@ -347,12 +343,13 @@ def score_wedge_by_manipulability(
         ], dtype=np.float64)
         frames.append(T.copy())
  
-    # Geometric Jacobian in the base frame  J = [Jv; Jw]  shape (6, 6)
+    # Geometric Jacobian in the base frame  J = [Jv; Jw]  shape (6, 6), velocity at the flange.
+    # With modified DH, joint i rotates about the z axis of frame i (frames[i]), through its origin.
     p_ee = frames[-1][:3, 3]
     J    = np.zeros((6, 6), dtype=np.float64)
     for i in range(6):
-        z_i = frames[i - 1][:3, 2] if i > 0 else np.array([0.0, 0.0, 1.0])
-        p_i = frames[i - 1][:3, 3] if i > 0 else np.zeros(3)
+        z_i = frames[i][:3, 2]
+        p_i = frames[i][:3, 3]
         J[:3, i] = np.cross(z_i, p_ee - p_i)
         J[3:, i] = z_i
  
@@ -377,10 +374,10 @@ def score_wedge_by_manipulability(
         else (raw_scores - s_min) / span
     )
 
-    # checking if it is well-conditioned
-    U, sigma, _ = np.linalg.svd(J[:3, :], full_matrices=False)
+    # Singularity checks on the full 6x6 Jacobian (same measure as MoveIt Servo)
+    sigma = np.linalg.svd(J, compute_uv=False)
     w    = float(np.prod(sigma))
-    cond = sigma[0] / sigma[-1] if sigma[-1] > 1e-10 else np.inf
+    cond = float(sigma[0] / sigma[-1]) if sigma[-1] > 1e-10 else np.inf
  
     if w < manipulability_threshold or cond > condition_threshold:
         print(
@@ -391,8 +388,8 @@ def score_wedge_by_manipulability(
         weights = np.zeros(wedge.shape[0], dtype=np.float64)
  
     # CSV layout (one row per call):
-    #   call_index | p_ee_x | p_ee_y | p_ee_z | J_00 … J_55  (36 values)
-    # J is stored row-major: J_00, J_01, …, J_05, J_10, …, J_55
+    #   call_index | p_ee_x | p_ee_y | p_ee_z | q_0 … q_5 | yoshikawa | condition | J_00 … J_55
+    # J is the full Jacobian, stored row-major: J_00, J_01, …, J_05, J_10, …, J_55
     # ------------------------------------------------------------------
     if csv_path is not None:
         csv_path = Path(csv_path)
@@ -414,8 +411,10 @@ def score_wedge_by_manipulability(
             writer = csv.writer(f)
             if write_header:
                 j_cols = [f"J_{r}{c}" for r in range(6) for c in range(6)]
-                writer.writerow(["call_index", "p_ee_x", "p_ee_y", "p_ee_z"] + j_cols)
-            writer.writerow([call_index] + p_ee_list + J_flat)
+                q_cols = [f"q_{i}" for i in range(6)]
+                writer.writerow(["call_index", "p_ee_x", "p_ee_y", "p_ee_z"] + q_cols
+                                + ["yoshikawa", "condition"] + j_cols)
+            writer.writerow([call_index] + p_ee_list + q.tolist() + [w, cond] + J_flat)
  
     return weights
 

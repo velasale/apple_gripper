@@ -139,7 +139,7 @@ class FakePressureNode(Node):
         self.declare_parameter('noise_amplitude',     2.0)
         self.declare_parameter('pressure_far',        1000.0)
         self.declare_parameter('pressure_contact',    223.0)
-        self.declare_parameter('publish_rate_hz',     100.0)
+        self.declare_parameter('publish_rate_hz',     50.0)
         self.declare_parameter('seal_pressure',         600.0)  # [hPa] match ENGAGEMENT_THRESHOLD
         self.declare_parameter('seal_release_distance', 0.0)    # [m] e.g. 0.01 threshold for disengagement
 
